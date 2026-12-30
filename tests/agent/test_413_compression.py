@@ -555,6 +555,31 @@ class TestPreflightCompression:
         assert [event for event, _ in events] == ["lifecycle", "warn", "compacted"]
         assert events[-1] == ("compacted", COMPACTION_DONE_STATUS)
 
+    @pytest.mark.parametrize("announce", [True, False])
+    def test_automatic_no_progress_retires_only_an_announced_phase(self, agent, announce):
+        """A single tool batch spans the protected head, leaving no window to summarize."""
+        agent.compression_enabled = False  # Skip the provider feasibility probe.
+        agent.context_compressor.emit_automatic_compaction_status = announce
+        events = []
+        agent.status_callback = lambda kind, text: events.append((kind, text))
+        calls = [
+            {"id": f"call_{i}", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+            for i in range(7)
+        ]
+        messages = [
+            {"role": "user", "content": "Check these tickets."},
+            {"role": "assistant", "content": "", "tool_calls": calls},
+            *({"role": "tool", "tool_call_id": call["id"], "content": "Open"} for call in calls),
+        ]
+
+        compressed, _ = agent._compress_context(messages, "system prompt", trigger="post_tool")
+
+        assert compressed == messages
+        assert agent.context_compressor._last_compression_telemetry["failure_class"] == "no_compressible_window"
+        assert [kind for kind, _ in events] == (["lifecycle", "ready"] if announce else [])
+        if announce:
+            assert events[-1][1].strip()  # The gateway drops an empty status.
+
     def test_compress_context_does_not_emit_completion_after_an_abort(self, agent):
         """An aborted summary must not claim that compaction completed."""
         agent.compression_enabled = False

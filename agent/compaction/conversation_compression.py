@@ -52,7 +52,7 @@ from agent.compaction.attempt import (
     DurableStateMixin, _COMPRESSOR_COOLDOWN_STATE_FIELDS, _snapshot_compressor_attempt_state, _COMPRESSOR_ATTEMPT_GENERATION,
     _claim_compressor_attempt, _mark_compressor_working_attempt, _raise_if_stale_attempt, _caller_attempt_is_current,
     _working_attempt_is_current, _install_compression_cancelled_check, _clear_compression_cancelled_check_if_owner,
-    _restore_compressor_attempt_state,
+    _compressor_attempt_is_current, _restore_compressor_attempt_state,
 )
 from agent.compaction._feasibility import (
     _direct_messages_for_pre_compress_memory, _lower_threshold_to_aux_context, check_compression_model_feasibility,
@@ -122,6 +122,7 @@ COMPACTION_HEARTBEAT_STATUS = CompactionProgressText(
 )
 
 COMPACTION_DONE_STATUS = "✓ Context compaction complete — continuing turn..."
+COMPACTION_STOPPED_STATUS = "Context compaction stopped."
 
 
 def _strip_marker_for_comparison(msgs: Any) -> Any:
@@ -169,13 +170,16 @@ def _hard_cancel_event(agent: Any) -> Optional[threading.Event]:
     return event if isinstance(event, threading.Event) else None
 
 
-def _emit_compaction_done(agent: Any) -> None:
+def _emit_compaction_done(agent: Any, *, aborted: bool = False) -> None:
     """Emit the structured terminal edge for a started compaction."""
     status_callback = agent.status_callback if isinstance(agent, NoticeSink) else None
     if not status_callback:
         return
     with _swallow('status_callback error in compaction completion', exc_info=True):
-        status_callback("compacted", COMPACTION_DONE_STATUS)
+        if aborted:
+            status_callback("ready", COMPACTION_STOPPED_STATUS)
+        else:
+            status_callback("compacted", COMPACTION_DONE_STATUS)
 
 
 # Every ROUTINE compression status line lives here: suppressed on chat platforms
@@ -215,7 +219,7 @@ CONTEXT_OVERFLOW_BLOCKED_WARNING_TEMPLATE = (
 
 # Formatted from the same constants the emission sites use, so noise-filter tests exercise the ACTUAL wording.
 ROUTINE_COMPRESSION_STATUS_SAMPLES = (
-    COMPACTION_STATUS, COMPACTION_HEARTBEAT_STATUS, COMPACTION_DONE_STATUS,
+    COMPACTION_STATUS, COMPACTION_HEARTBEAT_STATUS, COMPACTION_DONE_STATUS, COMPACTION_STOPPED_STATUS,
     PRE_API_COMPRESSION_STATUS_TEMPLATE.format(tokens=123456),
     PREFLIGHT_COMPRESSION_STATUS_TEMPLATE.format(tokens=120000, threshold=100000),
     IDLE_COMPACTION_STATUS_TEMPLATE.format(idle_seconds=3600, tokens=120000),
@@ -1494,7 +1498,7 @@ def _refresh_main_credential(agent: Any) -> None:
 
 def _announce_compression_start(
     agent: Any, *, message_count: int, approx_tokens: Optional[int], focus_topic: Optional[str], force: bool,
-    deferred: bool,
+    deferred: bool, generation: int,
 ) -> CompactionLifecycle:
     """Log the attempt, emit the (engine-customisable) compacting status, return the lifecycle."""
     logger.info(
@@ -1509,7 +1513,20 @@ def _announce_compression_start(
         )
     if status:
         agent._emit_status(status)
-    return CompactionLifecycle(agent, bool(status), deferred=deferred, emit_done=lambda: _emit_compaction_done(agent))
+
+    def clear_if_current() -> None:
+        # A stale snapshot can exit before dispatch. After dispatch, a lock sit-out
+        # can claim the next generation without taking over the running summary.
+        compressor = agent.context_compressor
+        if _compressor_attempt_is_current(compressor, generation) or _working_attempt_is_current(compressor, generation):
+            _emit_compaction_done(agent, aborted=True)
+
+    # Manual /compress owns its closing notice. An automatic no-op can otherwise leave
+    # clients showing "Compacting" until the next model token arrives.
+    return CompactionLifecycle(
+        agent, bool(status), deferred=deferred, emit_done=lambda: _emit_compaction_done(agent),
+        emit_aborted=None if force else clear_if_current,
+    )
 
 
 def compress_context(
@@ -1584,7 +1601,7 @@ def compress_context(
     # the Desktop working row is a bare spinner with no "Summarizing thread" label (#111294).
     lifecycle = _announce_compression_start(
         agent, message_count=_pre_msg_count, approx_tokens=approx_tokens, focus_topic=focus_topic, force=force,
-        deferred=defer_context_engine_notification,
+        deferred=defer_context_engine_notification, generation=attempt.generation,
     )
     # After the announce: an expired token's refresh is a blocking network call. Before the probe and summary call.
     _refresh_main_credential(agent)
@@ -1796,6 +1813,7 @@ __all__ = [
     "COMPACTION_HEARTBEAT_STATUS",
     "COMPACTION_STATUS",
     "COMPACTION_STATUS_MARKER",
+    "COMPACTION_STOPPED_STATUS",
     "check_compression_model_feasibility",
     "compaction_status_kind",
     "compress_context",

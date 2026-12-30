@@ -82,6 +82,20 @@ class TestSupersessionKeysOnWorkingAttempts:
         assert live != original or out is not live
         assert db.coordination.get_compression_lock_holder(session_id="LIVELOCK") is None
 
+    def test_sit_out_does_not_prevent_a_noop_from_clearing_its_notice(self, tmp_path: Path):
+        db, agent = _build_agent(tmp_path, "NOOP_NOTICE")
+        statuses = []
+        agent.status_callback = lambda kind, text: statuses.append(kind)
+
+        def no_progress(messages, **_kwargs):
+            _claim_compressor_attempt(agent.context_compressor)
+            return messages
+
+        agent.context_compressor.compress = no_progress
+        compress_context(agent, _messages(), "sys", approx_tokens=500_000)
+        assert statuses == ["lifecycle", "ready"]
+        assert db.coordination.get_compression_lock_holder(session_id="NOOP_NOTICE") is None
+
     def test_genuinely_newer_working_attempt_still_discards_late_candidate(
         self, tmp_path: Path
     ):
@@ -91,6 +105,8 @@ class TestSupersessionKeysOnWorkingAttempts:
         db, agent = _build_agent(tmp_path, "WORKING_SUPERSEDE")
         live = _messages()
         original = copy.deepcopy(live)
+        statuses = []
+        agent.status_callback = lambda kind, text: statuses.append(kind)
 
         def compress_and_get_superseded(messages, **_kwargs):
             # While this attempt's summary was in flight, a NEWER attempt
@@ -107,5 +123,7 @@ class TestSupersessionKeysOnWorkingAttempts:
             "attempt must be discarded, never committed over newer state"
         )
         assert live == original
+        assert "lifecycle" in statuses
+        assert "ready" not in statuses  # The newer attempt still owns the indicator.
         assert db.coordination.get_compression_lock_holder(session_id="WORKING_SUPERSEDE") is None
         seed_messages(db, "WORKING_SUPERSEDE", {"role": "assistant", "content": "still writable"})
